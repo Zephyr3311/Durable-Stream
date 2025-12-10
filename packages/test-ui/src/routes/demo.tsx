@@ -6,6 +6,7 @@ import {
   loadMultipleStreamsWithReducers,
   serverAtom,
   setStateReducer,
+  ssrStateCache,
   useServerAtom,
   useServerReducer,
   useServerState,
@@ -73,9 +74,12 @@ function todoReducer(state: TodoState, action: TodoAction): TodoState {
 const loadDemoData = createServerFn({ method: `GET` }).handler(async () => {
   const serverUrl = `http://localhost:8787/v1/stream`
 
-  console.log(`[SSR] Loading demo data from ${serverUrl} (with local reducers)`)
+  // Log cache status before loading
+  const cacheStats = ssrStateCache.stats()
+  console.log(`[SSR] Cache status before load:`, cacheStats)
 
   // Fetch events and compute state locally with our reducers
+  // With caching enabled (default), subsequent requests will only fetch new events!
   const data = await loadMultipleStreamsWithReducers(serverUrl, [
     {
       path: `demo/counter`,
@@ -96,7 +100,9 @@ const loadDemoData = createServerFn({ method: `GET` }).handler(async () => {
     },
   ])
 
-  console.log(`[SSR] Loaded hydration data (computed locally):`, data)
+  // Log cache status after loading
+  console.log(`[SSR] Cache status after load:`, ssrStateCache.stats())
+  console.log(`[SSR] Loaded hydration data:`, data)
 
   return data
 })

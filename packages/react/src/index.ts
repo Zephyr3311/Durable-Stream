@@ -34,6 +34,8 @@ export {
   computeStateFromEvents,
   loadStreamWithReducer,
   loadMultipleStreamsWithReducers,
+  // SSR state cache for incremental sync
+  ssrStateCache,
 } from "./ssr.js"
 export type {
   CreateServerStateLoaderOptions,
@@ -41,6 +43,7 @@ export type {
   Reducer as SSRReducer,
   StreamEvent as SSRStreamEvent,
   FetchEventsResponse,
+  FetchStreamEventsOptions,
   LoadStreamWithReducerOptions,
   StreamWithReducerConfig,
 } from "./ssr.js"

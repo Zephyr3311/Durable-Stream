@@ -23,6 +23,36 @@ Durable Streams provides a simple, production-proven protocol for creating and c
 > [!TIP]
 > Read the [Annoucing Durable Streams](https://electric-sql.com/blog/2025/12/09/announcing-durable-streams) post on the Electric blog.
 
+## Architecture Overview
+
+```mermaid
+flowchart TB
+    subgraph Clients["Client Applications"]
+        Web["Web Browser"]
+        Mobile["Mobile App"]
+        Native["Native Client"]
+    end
+
+    subgraph Protocol["Durable Streams Protocol"]
+        HTTP["HTTP API"]
+        Offsets["Offset-based\nResumption"]
+        Cache["CDN\nCaching"]
+    end
+
+    subgraph Server["Durable Streams Server"]
+        Store["Durable\nStorage"]
+        Registry["Stream\nRegistry"]
+    end
+
+    Web --> HTTP
+    Mobile --> HTTP
+    Native --> HTTP
+    HTTP --> Offsets
+    Offsets --> Cache
+    Cache --> Store
+    Store --> Registry
+```
+
 ## The Missing Primitive
 
 Modern applications frequently need ordered, durable sequences of data that can be replayed from arbitrary points and tailed in real time. Common patterns include:
@@ -45,25 +75,29 @@ AI products make this painfully visible. Token streaming is the UI for chat and 
 
 The protocol provides:
 
-- 🌐 **Universal** - Works anywhere HTTP works: web browsers, mobile apps, native clients, IoT devices, edge workers
-- 📦 **Simple** - Built on standard HTTP with no custom protocols
-- 🔄 **Resumable** - Offset-based reads let you resume from any point
-- ⚡ **Real-time** - Long-poll and SSE modes for live tailing with catch-up from any offset
-- 💰 **Economical** - HTTP-native design leverages CDN infrastructure for efficient scaling
-- 🎯 **Flexible** - Content-type agnostic byte streams
-- 🔌 **Composable** - Build higher-level abstractions on top (like Electric's real-time Postgres sync engine)
+- **Universal** - Works anywhere HTTP works: web browsers, mobile apps, native clients, IoT devices, edge workers
+- **Simple** - Built on standard HTTP with no custom protocols
+- **Resumable** - Offset-based reads let you resume from any point
+- **Real-time** - Long-poll and SSE modes for live tailing with catch-up from any offset
+- **Economical** - HTTP-native design leverages CDN infrastructure for efficient scaling
+- **Flexible** - Content-type agnostic byte streams
+- **Composable** - Build higher-level abstractions on top (like Electric's real-time Postgres sync engine)
 
 ## Packages
 
 This monorepo contains:
 
-- **[@durable-streams/client](./packages/client)** - TypeScript read-only client (smaller bundle)
-- **[@durable-streams/writer](./packages/writer)** - TypeScript read/write client (includes create/append/delete operations)
-- **[@durable-streams/server](./packages/server)** - Node.js reference server implementation
-- **[@durable-streams/cli](./packages/cli)** - Command-line tool
-- **[@durable-streams/test-ui](./packages/test-ui)** - Visual web interface for testing and exploring streams
-- **[@durable-streams/conformance-tests](./packages/conformance-tests)** - Protocol compliance test suite
-- **[@durable-streams/benchmarks](./packages/benchmarks)** - Performance benchmarking suite
+| Package                                                                | Description                                                  |
+| ---------------------------------------------------------------------- | ------------------------------------------------------------ |
+| **[@durable-streams/client](./packages/client)**                       | TypeScript read-only client (smaller bundle)                 |
+| **[@durable-streams/writer](./packages/writer)**                       | TypeScript read/write client (includes create/append/delete) |
+| **[@durable-streams/server](./packages/server)**                       | Node.js reference server implementation                      |
+| **[@durable-streams/react](./packages/react)**                         | React hooks for server-side state with real-time sync        |
+| **[@durable-streams/vite](./packages/vite)**                           | Vite plugin for SSR hydration and reducer extraction         |
+| **[@durable-streams/cli](./packages/cli)**                             | Command-line tool                                            |
+| **[@durable-streams/test-ui](./packages/test-ui)**                     | Visual web interface for testing and exploring streams       |
+| **[@durable-streams/conformance-tests](./packages/conformance-tests)** | Protocol compliance test suite                               |
+| **[@durable-streams/benchmarks](./packages/benchmarks)**               | Performance benchmarking suite                               |
 
 ## Try It Out Locally
 
@@ -188,6 +222,327 @@ const savedOffset = result.offset // Save this for later
 const resumed = await stream.read({ offset: savedOffset, live: false })
 ```
 
+---
+
+## React Integration
+
+The `@durable-streams/react` package provides React hooks for building real-time, synchronized applications with server-side state.
+
+### How It Works
+
+```mermaid
+sequenceDiagram
+    participant Client as React Client
+    participant Server as Durable Streams Server
+    participant Store as Stream Storage
+
+    Client->>Server: Subscribe to stream
+    Server->>Store: Read from offset
+    Store-->>Server: Events
+    Server-->>Client: Initial state + offset
+
+    Note over Client,Server: Real-time sync begins
+
+    Client->>Server: dispatch(action)
+    Server->>Store: Append event
+    Store-->>Server: New offset
+    Server-->>Client: Updated state
+    Server-->>Client: Broadcast to other clients
+```
+
+### Installation
+
+```bash
+npm install @durable-streams/react
+```
+
+### useServerState - Simple State Sync
+
+Like React's `useState`, but synchronized across all clients:
+
+```tsx
+import { PartyProvider, useServerState } from "@durable-streams/react"
+
+function App() {
+  return (
+    <PartyProvider serverUrl="http://localhost:8787/v1/stream">
+      <Counter />
+    </PartyProvider>
+  )
+}
+
+function Counter() {
+  // State is shared across all connected clients!
+  const [count, setCount] = useServerState(0, "my-counter")
+
+  return (
+    <div>
+      <span>{count}</span>
+      <button onClick={() => setCount((c) => c + 1)}>+</button>
+      <button onClick={() => setCount((c) => c - 1)}>-</button>
+    </div>
+  )
+}
+```
+
+### useServerReducer - Complex State with Actions
+
+Like React's `useReducer`, but with server-side persistence and sync:
+
+```tsx
+import { useServerReducer } from "@durable-streams/react"
+
+type Action =
+  | { type: "add"; text: string }
+  | { type: "toggle"; id: number }
+  | { type: "remove"; id: number }
+
+interface State {
+  todos: Array<{ id: number; text: string; done: boolean }>
+  nextId: number
+}
+
+function todoReducer(state: State, action: Action): State {
+  switch (action.type) {
+    case "add":
+      return {
+        ...state,
+        todos: [
+          ...state.todos,
+          { id: state.nextId, text: action.text, done: false },
+        ],
+        nextId: state.nextId + 1,
+      }
+    case "toggle":
+      return {
+        ...state,
+        todos: state.todos.map((t) =>
+          t.id === action.id ? { ...t, done: !t.done } : t
+        ),
+      }
+    case "remove":
+      return {
+        ...state,
+        todos: state.todos.filter((t) => t.id !== action.id),
+      }
+  }
+}
+
+function TodoList() {
+  const [state, dispatch] = useServerReducer(
+    todoReducer,
+    { todos: [], nextId: 1 },
+    "my-todos"
+  )
+
+  return (
+    <div>
+      {state.todos.map((todo) => (
+        <div key={todo.id}>
+          <input
+            type="checkbox"
+            checked={todo.done}
+            onChange={() => dispatch({ type: "toggle", id: todo.id })}
+          />
+          <span>{todo.text}</span>
+          <button onClick={() => dispatch({ type: "remove", id: todo.id })}>
+            Delete
+          </button>
+        </div>
+      ))}
+      <button
+        onClick={() => {
+          const text = prompt("New todo:")
+          if (text) dispatch({ type: "add", text })
+        }}
+      >
+        Add Todo
+      </button>
+    </div>
+  )
+}
+```
+
+### serverAtom - Jotai-style Atoms
+
+Define state once, use anywhere:
+
+```tsx
+import { serverAtom, useServerAtom } from "@durable-streams/react"
+
+// Define the atom
+const counterAtom = serverAtom({
+  key: "global-counter",
+  default: 0,
+})
+
+// Use in any component - all instances share the same state
+function CounterDisplay() {
+  const [count] = useServerAtom(counterAtom)
+  return <span>Count: {count}</span>
+}
+
+function CounterButton() {
+  const [, setCount] = useServerAtom(counterAtom)
+  return <button onClick={() => setCount((c) => c + 1)}>Increment</button>
+}
+```
+
+---
+
+## SSR Hydration with TanStack Start
+
+For server-side rendering, the `@durable-streams/react` package provides utilities for SSR hydration with incremental sync caching.
+
+### SSR Data Flow
+
+```mermaid
+flowchart TB
+    subgraph SSR["Server-Side Rendering"]
+        Loader["Route Loader"]
+        Cache["SSR State Cache"]
+        Compute["Compute State\n(run reducer locally)"]
+    end
+
+    subgraph DS["Durable Streams Server"]
+        Events["GET /events\n(with fromOffset)"]
+    end
+
+    subgraph Client["Client Hydration"]
+        Hydrate["HydrationBoundary"]
+        Hooks["useServerState\nuseServerReducer"]
+        Subscribe["Subscribe from\nhydrated offset"]
+    end
+
+    Loader --> Cache
+    Cache -->|"Cache hit"| Compute
+    Cache -->|"Cache miss"| Events
+    Events -->|"New events only"| Compute
+    Compute --> Hydrate
+    Hydrate --> Hooks
+    Hooks --> Subscribe
+```
+
+### Setup with TanStack Start
+
+```tsx
+// routes/demo.tsx
+import { createFileRoute } from "@tanstack/react-router"
+import { createServerFn } from "@tanstack/react-start"
+import {
+  HydrationBoundary,
+  PartyProvider,
+  loadMultipleStreamsWithReducers,
+  setStateReducer,
+  useServerState,
+  useServerReducer,
+} from "@durable-streams/react"
+
+// Define your reducer (shared between SSR and client)
+function todoReducer(state, action) {
+  // ... reducer logic
+}
+
+// SSR loader - runs on server, computes state locally
+const loadDemoData = createServerFn({ method: "GET" }).handler(async () => {
+  const serverUrl = "http://localhost:8787/v1/stream"
+
+  // Fetch events and compute state with local reducers
+  // Caching is automatic - subsequent SSR requests only fetch new events!
+  return loadMultipleStreamsWithReducers(serverUrl, [
+    {
+      path: "demo/counter",
+      reducer: setStateReducer, // Built-in for useServerState
+      initialState: 0,
+    },
+    {
+      path: "demo/todos",
+      reducer: todoReducer, // Your custom reducer
+      initialState: { todos: [], nextId: 1 },
+      usePayloadAsAction: true, // Required for useServerReducer
+    },
+  ])
+})
+
+// Route component
+function DemoPage() {
+  const data = Route.useLoaderData()
+
+  return (
+    <PartyProvider serverUrl="http://localhost:8787/v1/stream">
+      <HydrationBoundary data={data}>
+        <Counter />
+        <TodoList />
+      </HydrationBoundary>
+    </PartyProvider>
+  )
+}
+
+export const Route = createFileRoute("/demo")({
+  loader: loadDemoData,
+  component: DemoPage,
+})
+```
+
+### Incremental Sync Caching
+
+The SSR loader automatically caches computed state. On subsequent requests:
+
+```
+First Request:
+┌────────────────────────────────────────────────────────┐
+│  1. Check cache → empty                                │
+│  2. Fetch ALL events from server                       │
+│  3. Run reducer to compute state                       │
+│  4. Cache state + offset                               │
+│  5. Return to client                                   │
+└────────────────────────────────────────────────────────┘
+
+Subsequent Requests (no new events):
+┌────────────────────────────────────────────────────────┐
+│  1. Check cache → found at offset X                    │
+│  2. Fetch events with fromOffset=X                     │
+│  3. Server returns 0 events                            │
+│  4. Return cached state directly ← FAST!               │
+└────────────────────────────────────────────────────────┘
+
+Subsequent Requests (with new events):
+┌────────────────────────────────────────────────────────┐
+│  1. Check cache → found at offset X                    │
+│  2. Fetch events with fromOffset=X                     │
+│  3. Server returns only NEW events                     │
+│  4. Apply new events to cached state                   │
+│  5. Update cache, return to client                     │
+└────────────────────────────────────────────────────────┘
+```
+
+### Cache Management
+
+```typescript
+import { ssrStateCache } from "@durable-streams/react"
+
+// View cache stats
+console.log(ssrStateCache.stats())
+// { size: 3, paths: ["demo/counter", "demo/todos", ...] }
+
+// Clear all cached state
+ssrStateCache.clear()
+
+// Clear specific stream
+ssrStateCache.delete("demo/counter")
+
+// Disable caching for specific streams
+loadStreamWithReducer({
+  serverUrl: "...",
+  path: "volatile/stream",
+  reducer: myReducer,
+  initialState: {},
+  useCache: false, // Disable caching
+})
+```
+
+---
+
 ## Protocol in 60 Seconds
 
 Here's the protocol in action with raw HTTP:
@@ -308,6 +663,18 @@ In JSON mode:
 
 ## Offset Semantics
 
+```mermaid
+flowchart LR
+    Start["-1"\nStream Start] --> A["offset_001"]
+    A --> B["offset_002"]
+    B --> C["offset_003"]
+    C --> D["offset_004"]
+    D --> End["Current\nEnd"]
+
+    style Start fill:#e1f5fe
+    style End fill:#c8e6c9
+```
+
 Offsets are opaque tokens that identify positions within a stream:
 
 - **Opaque strings** - Treat as black boxes; don't parse or construct them
@@ -331,13 +698,15 @@ Durable Streams is built on a simple HTTP-based protocol. See [PROTOCOL.md](./PR
 
 **Core operations:**
 
-- `PUT /stream/{path}` - Create a new stream
-- `POST /stream/{path}` - Append bytes to a stream
-- `GET /stream/{path}?offset=X` - Read from a stream (catch-up)
-- `GET /stream/{path}?offset=X&live=long-poll` - Live tail (long-poll)
-- `GET /stream/{path}?offset=X&live=sse` - Live tail (Server-Sent Events)
-- `DELETE /stream/{path}` - Delete a stream
-- `HEAD /stream/{path}` - Get stream metadata
+| Method   | Endpoint                                 | Description                    |
+| -------- | ---------------------------------------- | ------------------------------ |
+| `PUT`    | `/stream/{path}`                         | Create a new stream            |
+| `POST`   | `/stream/{path}`                         | Append bytes to a stream       |
+| `GET`    | `/stream/{path}?offset=X`                | Read from a stream (catch-up)  |
+| `GET`    | `/stream/{path}?offset=X&live=long-poll` | Live tail (long-poll)          |
+| `GET`    | `/stream/{path}?offset=X&live=sse`       | Live tail (Server-Sent Events) |
+| `DELETE` | `/stream/{path}`                         | Delete a stream                |
+| `HEAD`   | `/stream/{path}`                         | Get stream metadata            |
 
 **Key features:**
 
@@ -386,6 +755,43 @@ Durable Streams is built for production scale:
 
 Backend streaming systems like Kafka, RabbitMQ, and Kinesis excel at server-to-server messaging and backend event processing. Durable Streams complements these systems by solving a different problem: **reliably streaming data to client applications**.
 
+```mermaid
+flowchart LR
+    subgraph Backend["Backend Systems"]
+        Kafka["Kafka"]
+        DB["Database"]
+        Queue["Message Queue"]
+    end
+
+    subgraph App["Application Server"]
+        Auth["Authorization"]
+        Transform["Data Shaping"]
+        Filter["Filtering"]
+    end
+
+    subgraph DS["Durable Streams"]
+        Protocol["HTTP Protocol"]
+        CDN["CDN Caching"]
+    end
+
+    subgraph Clients["Client Applications"]
+        Web["Web"]
+        Mobile["Mobile"]
+        Native["Native"]
+    end
+
+    Kafka --> Auth
+    DB --> Auth
+    Queue --> Auth
+    Auth --> Transform
+    Transform --> Filter
+    Filter --> Protocol
+    Protocol --> CDN
+    CDN --> Web
+    CDN --> Mobile
+    CDN --> Native
+```
+
 The challenges of streaming to clients are distinct from server-to-server streaming:
 
 - **Client diversity** - Supporting web browsers, mobile apps, native clients, each with different capabilities and constraints
@@ -396,12 +802,6 @@ The challenges of streaming to clients are distinct from server-to-server stream
 - **Data shaping and authorization** - Backend streams typically contain raw, unfiltered events; client streams need per-user filtering, transformation, and authorization applied
 
 **Complementary architecture:**
-
-```
-Kafka/RabbitMQ → Application Server → Durable Streams → Clients
-(server-to-server)   (shapes data,      (server-to-client)
-                      authorizes)
-```
 
 Your application server consumes from backend streaming systems, applies authorization logic, shapes data for specific clients, and fans out via Durable Streams. This separation allows:
 
@@ -414,13 +814,14 @@ Your application server consumes from backend streaming systems, applies authori
 
 Server-Sent Events (SSE) and WebSockets provide real-time communication, but both share fundamental limitations for durable streaming:
 
-- **No durability** - Both are ephemeral; disconnect and data is lost
-- **No standardized resumption** - No standard way to resume from a specific position after reconnection
-- **No catch-up protocol** - No defined way to retrieve historical data before switching to live mode
-- **Custom implementation required** - You must build your own storage, replay, and reconnection logic
-- **Poor caching integration** - Neither integrates well with HTTP caching infrastructure
-
-SSE is also text-only. WebSockets require stateful connection management, sticky sessions for load balancing, and custom message framing.
+| Feature    | SSE    | WebSockets | Durable Streams |
+| ---------- | ------ | ---------- | --------------- |
+| Durability | No     | No         | Yes             |
+| Resumption | Manual | Manual     | Built-in        |
+| Catch-up   | Manual | Manual     | Built-in        |
+| Caching    | Poor   | None       | CDN-friendly    |
+| Binary     | No     | Yes        | Yes             |
+| Stateless  | No     | No         | Yes             |
 
 **Durable Streams addresses all of these:**
 

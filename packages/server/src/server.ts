@@ -562,8 +562,9 @@ export class DurableStreamTestServer {
 
   /**
    * Handle GET /events - return raw events for local reducer computation
+   * Supports incremental sync via ?fromOffset= query parameter
    */
-  private handleGetEvents(path: string, _url: URL, res: ServerResponse): void {
+  private handleGetEvents(path: string, url: URL, res: ServerResponse): void {
     const stream = this.store.get(path)
     if (!stream) {
       // Stream doesn't exist - return empty events
@@ -572,14 +573,23 @@ export class DurableStreamTestServer {
       return
     }
 
-    // Read all messages
-    const { messages } = this.store.read(path)
+    // Support incremental sync - only return events after the given offset
+    const fromOffset = url.searchParams.get(`fromOffset`)
+
+    // Read messages from the given offset (or all if not specified)
+    const { messages } = this.store.read(path, fromOffset ?? undefined)
 
     // Parse events from messages
     const events = this.reducerManager.parseEvents(messages)
 
     res.writeHead(200, { "content-type": `application/json` })
-    res.end(JSON.stringify({ events, offset: stream.currentOffset }))
+    res.end(
+      JSON.stringify({
+        events,
+        offset: stream.currentOffset,
+        fromOffset: fromOffset ?? null,
+      })
+    )
   }
 
   /**

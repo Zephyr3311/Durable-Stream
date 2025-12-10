@@ -34,7 +34,79 @@ export interface StreamEvent {
 export interface FetchEventsResponse {
   events: Array<StreamEvent>
   offset: string | null
+  /** The offset we requested from (for incremental sync) */
+  fromOffset?: string | null
 }
+
+// ============================================================================
+// SSR State Cache - for incremental sync between SSR requests
+// ============================================================================
+
+/**
+ * Cached state entry for a stream
+ */
+export interface CachedStreamState {
+  state: unknown
+  offset: string
+  cachedAt: number
+}
+
+/**
+ * In-memory cache for SSR state.
+ * This cache lives in the SSR server process (TanStack Start).
+ * On subsequent SSR requests, we can fetch only new events since the cached offset.
+ */
+export class SSRStateCache {
+  private cache = new Map<string, CachedStreamState>()
+
+  /**
+   * Get cached state for a stream path
+   */
+  get(path: string): CachedStreamState | undefined {
+    return this.cache.get(path)
+  }
+
+  /**
+   * Set cached state for a stream path
+   */
+  set(path: string, state: unknown, offset: string): void {
+    this.cache.set(path, {
+      state,
+      offset,
+      cachedAt: Date.now(),
+    })
+  }
+
+  /**
+   * Clear cache for a specific path
+   */
+  delete(path: string): void {
+    this.cache.delete(path)
+  }
+
+  /**
+   * Clear all cached states
+   */
+  clear(): void {
+    this.cache.clear()
+  }
+
+  /**
+   * Get cache stats for debugging
+   */
+  stats(): { size: number; paths: Array<string> } {
+    return {
+      size: this.cache.size,
+      paths: Array.from(this.cache.keys()),
+    }
+  }
+}
+
+/**
+ * Global SSR state cache instance.
+ * This is shared across all SSR requests in the same server process.
+ */
+export const ssrStateCache: SSRStateCache = new SSRStateCache()
 
 /**
  * Options for creating a server state loader
@@ -192,18 +264,35 @@ export function generateHydrationScript(
 // ============================================================================
 
 /**
+ * Options for fetching stream events
+ */
+export interface FetchStreamEventsOptions {
+  /** Fetch events starting after this offset (for incremental sync) */
+  fromOffset?: string
+  /** Additional headers */
+  headers?: Record<string, string>
+}
+
+/**
  * Fetch raw events from a stream.
  * The server just returns events, no reducer needed.
+ * Supports incremental sync via fromOffset option.
  */
 export async function fetchStreamEvents(
   serverUrl: string,
   path: string,
-  headers?: Record<string, string>
+  options?: FetchStreamEventsOptions
 ): Promise<FetchEventsResponse> {
-  const url = `${serverUrl}/${path}/events`
+  const { fromOffset, headers } = options ?? {}
+  const url = new URL(`${serverUrl}/${path}/events`)
+
+  // Add fromOffset for incremental sync
+  if (fromOffset) {
+    url.searchParams.set(`fromOffset`, fromOffset)
+  }
 
   try {
-    const response = await fetch(url, {
+    const response = await fetch(url.toString(), {
       method: `GET`,
       headers: {
         Accept: `application/json`,
@@ -276,12 +365,22 @@ export interface LoadStreamWithReducerOptions<TState, TAction> {
    * For useServerState streams, leave as false (default).
    */
   usePayloadAsAction?: boolean
+  /**
+   * Enable incremental sync using SSR state cache.
+   * When enabled, subsequent SSR requests will only fetch new events
+   * since the last cached offset, improving SSR performance.
+   * Default: true
+   */
+  useCache?: boolean
 }
 
 /**
  * Load stream state by fetching events and computing state locally.
  * Use this when you want to run the reducer on your SSR server
  * instead of requiring the durable-streams server to know about reducers.
+ *
+ * Supports incremental sync: on subsequent SSR requests, only fetches
+ * new events since the last cached offset and applies them to the cached state.
  *
  * Example usage:
  * ```ts
@@ -307,13 +406,48 @@ export async function loadStreamWithReducer<TState, TAction>(
     initialState,
     headers,
     usePayloadAsAction,
+    useCache = true,
   } = options
 
-  const { events, offset } = await fetchStreamEvents(serverUrl, path, headers)
+  // Check for cached state
+  const cached = useCache ? ssrStateCache.get(path) : undefined
 
-  const state = computeStateFromEvents(events, reducer, initialState, {
-    usePayloadAsAction,
+  // Fetch events (from cache offset if available, otherwise all events)
+  const { events, offset } = await fetchStreamEvents(serverUrl, path, {
+    fromOffset: cached?.offset,
+    headers,
   })
+
+  let state: TState
+
+  if (cached && events.length === 0 && offset === cached.offset) {
+    // No new events since cached state - use cached state directly
+    console.log(
+      `[SSR Cache] ${path}: cache hit, no new events (offset: ${offset})`
+    )
+    state = cached.state as TState
+  } else if (cached && events.length > 0) {
+    // Have cached state and new events - apply new events to cached state
+    console.log(
+      `[SSR Cache] ${path}: incremental sync, ${events.length} new events (from offset: ${cached.offset} to: ${offset})`
+    )
+    state = computeStateFromEvents(events, reducer, cached.state as TState, {
+      usePayloadAsAction,
+    })
+  } else {
+    // No cache or cache miss - compute from scratch (events contains all events)
+    console.log(
+      `[SSR Cache] ${path}: full load, ${events.length} events (offset: ${offset})`
+    )
+    state = computeStateFromEvents(events, reducer, initialState, {
+      usePayloadAsAction,
+    })
+  }
+
+  // Update cache with new state and offset
+  if (useCache && offset) {
+    ssrStateCache.set(path, state, offset)
+  }
 
   return {
     state,
@@ -334,6 +468,11 @@ export interface StreamWithReducerConfig<TState = unknown, TAction = unknown> {
    * For useServerState streams, leave as false (default).
    */
   usePayloadAsAction?: boolean
+  /**
+   * Enable incremental sync using SSR state cache.
+   * Default: true
+   */
+  useCache?: boolean
 }
 
 /**
@@ -376,6 +515,7 @@ export async function loadMultipleStreamsWithReducers(
         initialState: config.initialState,
         headers,
         usePayloadAsAction: config.usePayloadAsAction,
+        useCache: config.useCache,
       })
       return { path: config.path, result }
     })
