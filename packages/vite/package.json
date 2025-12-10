@@ -1,0 +1,52 @@
+{
+  "name": "@durable-streams/vite",
+  "version": "0.0.0",
+  "description": "Vite plugin for server-side reducer extraction and SSR hydration",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsdown",
+    "dev": "tsdown --watch",
+    "test": "vitest",
+    "test:run": "vitest run"
+  },
+  "keywords": [
+    "durable",
+    "stream",
+    "vite",
+    "plugin",
+    "ssr",
+    "reducer",
+    "hydration"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/durable-streams/durable-streams.git",
+    "directory": "packages/vite"
+  },
+  "license": "Apache-2.0",
+  "dependencies": {
+    "@babel/generator": "^7.26.0",
+    "@babel/parser": "^7.26.0",
+    "@babel/traverse": "^7.26.0",
+    "@babel/types": "^7.26.0"
+  },
+  "peerDependencies": {
+    "vite": ">=5.0.0"
+  },
+  "devDependencies": {
+    "@types/babel__generator": "^7.6.8",
+    "@types/babel__traverse": "^7.20.6",
+    "vite": "^7.0.0"
+  }
+}

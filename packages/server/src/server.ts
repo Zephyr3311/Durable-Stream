@@ -5,6 +5,7 @@
 import { createServer } from "node:http"
 import { StreamStore } from "./store"
 import { FileBackedStreamStore } from "./file-store"
+import { ReducerManager, StateCache } from "./reducer-manager"
 import type { IncomingMessage, Server, ServerResponse } from "node:http"
 import type { StreamLifecycleEvent, TestServerOptions } from "./types"
 
@@ -27,6 +28,8 @@ const CURSOR_QUERY_PARAM = `cursor`
  */
 export class DurableStreamTestServer {
   readonly store: StreamStore | FileBackedStreamStore
+  readonly reducerManager: ReducerManager
+  readonly stateCache: StateCache
   private server: Server | null = null
   private options: Required<
     Omit<TestServerOptions, `dataDir` | `onStreamCreated` | `onStreamDeleted`>
@@ -46,6 +49,10 @@ export class DurableStreamTestServer {
     } else {
       this.store = new StreamStore()
     }
+
+    // Initialize reducer manager and state cache
+    this.reducerManager = new ReducerManager()
+    this.stateCache = new StateCache()
 
     this.options = {
       port: options.port ?? 0,
@@ -173,6 +180,26 @@ export class DurableStreamTestServer {
     }
 
     try {
+      // Check for special /state, /dispatch, and /events endpoints
+      const stateMatch = path.match(/^(.+)\/state$/)
+      const dispatchMatch = path.match(/^(.+)\/dispatch$/)
+      const eventsMatch = path.match(/^(.+)\/events$/)
+
+      if (stateMatch && method === `GET`) {
+        this.handleGetState(stateMatch[1]!, url, res)
+        return
+      }
+
+      if (dispatchMatch && method === `POST`) {
+        await this.handleDispatch(dispatchMatch[1]!, req, res)
+        return
+      }
+
+      if (eventsMatch && method === `GET`) {
+        this.handleGetEvents(eventsMatch[1]!, url, res)
+        return
+      }
+
       switch (method) {
         case `PUT`:
           await this.handleCreate(path, req, res)
@@ -531,6 +558,231 @@ export class DurableStreamTestServer {
 
     res.writeHead(204)
     res.end()
+  }
+
+  /**
+   * Handle GET /events - return raw events for local reducer computation
+   */
+  private handleGetEvents(path: string, _url: URL, res: ServerResponse): void {
+    const stream = this.store.get(path)
+    if (!stream) {
+      // Stream doesn't exist - return empty events
+      res.writeHead(200, { "content-type": `application/json` })
+      res.end(JSON.stringify({ events: [], offset: null }))
+      return
+    }
+
+    // Read all messages
+    const { messages } = this.store.read(path)
+
+    // Parse events from messages
+    const events = this.reducerManager.parseEvents(messages)
+
+    res.writeHead(200, { "content-type": `application/json` })
+    res.end(JSON.stringify({ events, offset: stream.currentOffset }))
+  }
+
+  /**
+   * Handle GET /state - compute and return current state for SSR
+   */
+  private handleGetState(path: string, url: URL, res: ServerResponse): void {
+    const reducerId = url.searchParams.get(`reducerId`)
+    const initialStateParam = url.searchParams.get(`initialState`)
+
+    if (!reducerId) {
+      res.writeHead(400, { "content-type": `application/json` })
+      res.end(
+        JSON.stringify({ error: `reducerId query parameter is required` })
+      )
+      return
+    }
+
+    // Check if reducer is registered
+    if (!this.reducerManager.has(reducerId)) {
+      res.writeHead(400, { "content-type": `application/json` })
+      res.end(JSON.stringify({ error: `Unknown reducer: ${reducerId}` }))
+      return
+    }
+
+    // Get stream
+    const stream = this.store.get(path)
+    if (!stream) {
+      // Stream doesn't exist - return initial state
+      let initialState: unknown = null
+      if (initialStateParam) {
+        try {
+          initialState = JSON.parse(initialStateParam)
+        } catch {
+          initialState = null
+        }
+      }
+      res.writeHead(200, { "content-type": `application/json` })
+      res.end(JSON.stringify({ state: initialState, offset: null }))
+      return
+    }
+
+    // Check cache
+    const cached = this.stateCache.get(path, stream.currentOffset)
+    if (cached) {
+      res.writeHead(200, { "content-type": `application/json` })
+      res.end(JSON.stringify({ state: cached.state, offset: cached.offset }))
+      return
+    }
+
+    // Parse initial state
+    let initialState: unknown = null
+    if (initialStateParam) {
+      try {
+        initialState = JSON.parse(initialStateParam)
+      } catch {
+        // Default to null
+      }
+    }
+
+    // Read all messages
+    const { messages } = this.store.read(path)
+
+    // Compute state
+    const result = this.reducerManager.computeState(
+      reducerId,
+      messages,
+      initialState
+    )
+
+    if (result.error) {
+      res.writeHead(500, { "content-type": `application/json` })
+      res.end(JSON.stringify({ error: result.error.message }))
+      return
+    }
+
+    // Cache the result
+    this.stateCache.set(path, result.state, stream.currentOffset)
+
+    res.writeHead(200, { "content-type": `application/json` })
+    res.end(
+      JSON.stringify({ state: result.state, offset: stream.currentOffset })
+    )
+  }
+
+  /**
+   * Handle POST /dispatch - validate and append action
+   */
+  private async handleDispatch(
+    path: string,
+    req: IncomingMessage,
+    res: ServerResponse
+  ): Promise<void> {
+    const body = await this.readBody(req)
+
+    if (body.length === 0) {
+      res.writeHead(400, { "content-type": `application/json` })
+      res.end(JSON.stringify({ success: false, error: `Empty body` }))
+      return
+    }
+
+    let payload: {
+      reducerId?: string
+      action?: { type: string; [key: string]: unknown }
+      initialState?: unknown
+    }
+    try {
+      payload = JSON.parse(new TextDecoder().decode(body)) as typeof payload
+    } catch {
+      res.writeHead(400, { "content-type": `application/json` })
+      res.end(JSON.stringify({ success: false, error: `Invalid JSON` }))
+      return
+    }
+
+    const { reducerId, action, initialState } = payload
+
+    if (!reducerId) {
+      res.writeHead(400, { "content-type": `application/json` })
+      res.end(
+        JSON.stringify({ success: false, error: `reducerId is required` })
+      )
+      return
+    }
+
+    if (!action || !action.type) {
+      res.writeHead(400, { "content-type": `application/json` })
+      res.end(
+        JSON.stringify({
+          success: false,
+          error: `action with type is required`,
+        })
+      )
+      return
+    }
+
+    // Check if reducer is registered
+    if (!this.reducerManager.has(reducerId)) {
+      res.writeHead(400, { "content-type": `application/json` })
+      res.end(
+        JSON.stringify({
+          success: false,
+          error: `Unknown reducer: ${reducerId}`,
+        })
+      )
+      return
+    }
+
+    // Get or create stream
+    let stream = this.store.get(path)
+    if (!stream) {
+      // Create the stream
+      await Promise.resolve(
+        this.store.create(path, { contentType: `application/json` })
+      )
+      stream = this.store.get(path)!
+    }
+
+    // Compute current state
+    const { messages } = this.store.read(path)
+    const currentResult = this.reducerManager.computeState(
+      reducerId,
+      messages,
+      initialState ?? null
+    )
+
+    // Validate the action
+    const validation = this.reducerManager.validateAction(
+      reducerId,
+      currentResult.state,
+      action
+    )
+
+    if (!validation.valid) {
+      const errorMessage =
+        validation.error?.message ??
+        `Action rejected: reducer returned unchanged state`
+      res.writeHead(400, { "content-type": `application/json` })
+      res.end(JSON.stringify({ success: false, error: errorMessage }))
+      return
+    }
+
+    // Append the event
+    const event = {
+      type: action.type,
+      payload: action,
+      ts: Date.now(),
+    }
+
+    const eventData = new TextEncoder().encode(JSON.stringify(event))
+    const message = await Promise.resolve(
+      this.store.append(path, eventData, { contentType: `application/json` })
+    )
+
+    // Update cache
+    this.stateCache.set(path, validation.newState, message.offset)
+
+    res.writeHead(200, { "content-type": `application/json` })
+    res.end(
+      JSON.stringify({
+        success: true,
+        state: validation.newState,
+        offset: message.offset,
+      })
+    )
   }
 
   // ============================================================================
